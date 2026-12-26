@@ -1,7 +1,7 @@
-from llm_sdk.Small_LLM_Model import Small_LLM_Model
 from collections.abc import Iterable
 from heapq import nlargest
 import json
+from typing import Any
 
 
 # Looks for the best match.
@@ -24,7 +24,7 @@ def format_find_best_match(needle: str, haystack: Iterable[str]) -> set[str]:
     return hay_cp
 
 
-class ModelConstainer:
+class ModelConstrainer:
     class FunctionNameGenerationFailed(Exception):
         def __init__(self, *args: object) -> None:
             super().__init__(*args)
@@ -41,13 +41,17 @@ class ModelConstainer:
         def __init__(self, *args: object) -> None:
             super().__init__(*args)
 
-    def __encode_str(self, input: str) -> list[int]:
+    class BadModel(Exception):
+        def __init__(self, *args: object) -> None:
+            super().__init__(*args)
+
+    def __encode_str(self, input: str) -> Iterable[int]:
         return [int(t) for t in self.model.encode(input)[0]]
 
     def __decode(self, input: list[int]) -> list[str]:
         return [self.model.decode([i]) for i in input]
 
-    def __resolve_encoded(self, enc) -> enumerate[float]:
+    def __resolve_encoded(self, enc: Iterable[int]) -> enumerate[float]:
         return enumerate(self.model.get_logits_from_input_ids(enc))
 
     def __get_best(self, out_enc_arr: enumerate[float]) -> int:
@@ -68,13 +72,15 @@ class ModelConstainer:
                 )
             )
 
-    def __get_fn_from_name(self, name: str) -> dict | None:
+    def __get_fn_from_name(
+            self,
+            name: str) -> dict[str, str | dict[str, str]] | None:
         for o in self.function_database:
             if o['name'] == name:
                 return o
         return None
 
-    def __get_sample_response(self):
+    def __get_sample_response(self) -> str:
         return "{'prompt': 'Give me a sample template response', 'name': " \
             "'name_of_the_called_function_which_MUST_be_in_the_list', " \
             "'parameters': {'param_a': 'value_of_param_a', " \
@@ -88,7 +94,7 @@ class ModelConstainer:
                         s[0:i+1] for s in ls if i < len(s) and s[i] == ls[0][i]
                         ] for i in range(len(ls[0]))
                     ) if len(a) == len(ls)]
-                )[-1][0].rstrip('_')
+                )[-1][0].rstrip('_').rstrip('-').rstrip("'")
 
     def __parse_number(self, val: str) -> int | float:
         try:
@@ -97,7 +103,7 @@ class ModelConstainer:
             try:
                 return float(val)
             except TypeError:
-                raise ModelConstainer.ArgGenerationFailed(
+                raise ModelConstrainer.ArgGenerationFailed(
                     "Model generated an invalid number parameter"
                     )
 
@@ -113,7 +119,7 @@ class ModelConstainer:
             pos = next((i for (i, c) in enumerate(out) if c in charset), -1)
             if pos != -1:
                 return out[0:pos]
-        raise ModelConstainer.ArgGenerationFailed()
+        raise ModelConstrainer.ArgGenerationFailed()
 
     def __parse_bool(self, value: str) -> bool | None:
         match value.strip().lower():
@@ -125,13 +131,24 @@ class ModelConstainer:
                 return None
 
     def __init__(
-            self, model: Small_LLM_Model,
-            function_database: Iterable[dict]
+            self, model: Any,
+            function_database: Iterable[dict[str, str | dict[str, str]]]
             ) -> None:
         self.model = model
+        if (
+            not hasattr(model, "encode")
+            or not hasattr(model, "get_logits_from_input_ids")
+        ):
+            if hasattr(model, "generate"):
+                self.model.get_logits_from_input_ids = self.model.generate
+            if hasattr(model, "decode"):
+                self.model.get_logits_from_input_ids = self.model.decode
+            raise ModelConstrainer.BadModel(
+                "The given model does not provide the required methods"
+                )
         self.setDatabase(function_database)
         self.database_str = str(json.dumps(function_database))
-        self.functions_names = [v['name'] for v in self.function_database]
+        self.functions_names = [str(v['name']) for v in self.function_database]
         self.functions_common_prefix = self.__get_common_prefix_evil(
             self.functions_names
             )
@@ -153,7 +170,7 @@ class ModelConstainer:
                 return match_t.pop()                    # found match
             if len(match_t) == 0:
                 if i < 3:                               # diverged too fast
-                    raise ModelConstainer.FunctionNameGenerationFailed()
+                    raise ModelConstrainer.FunctionNameGenerationFailed()
                 else:                                   # diverged suddently
                     return match.pop()
             match = match_t
@@ -181,7 +198,7 @@ class ModelConstainer:
                 self.input += str(res)
                 return res
             case _:
-                raise ModelConstainer.BadParameterType()
+                raise ModelConstrainer.BadParameterType()
 
     def evaluatePrompt(
             self,
@@ -197,21 +214,26 @@ class ModelConstainer:
         self.input += self.__get_sample_response()
         self.input += '{"prompt": "' + self.prompt + '", "name":"'
         self.fn_name = self.getFunctionName()
-        # self.fn_name = "fn_add_numbers"
         self.function = self.__get_fn_from_name(self.fn_name)
 
         self.input += self.fn_name + '", "parameters": {'
         if (
             not self.function
             or 'parameters' not in self.function
-            or self.function['parameters'] is dict
+            or isinstance(self.function['parameters'], str)
         ):
-            raise ModelConstainer.BadJSONDefinitionFile()
+            raise ModelConstrainer.BadJSONDefinitionFile()
         self.params = self.function['parameters']
-        self.params_out = {}
-        if self.params is dict:
-            raise ModelConstainer.BadJSONDefinitionFile
+        if not isinstance(self.params, dict):
+            raise ModelConstrainer.BadJSONDefinitionFile(
+                "Function parameters are ill-defined"
+                )
+        self.params_out: dict[str, str | float | int | bool] = {}
         for (i, (arg, t_type)) in enumerate(self.params.items()):
+            if not isinstance(t_type, dict):
+                raise self.BadJSONDefinitionFile(
+                    "Function parameters are ill-defined"
+                    )
             if not silent:
                 print("Generating argument", arg, "of type", t_type['type'])
             self.input += '"'+arg+'":"'
@@ -237,9 +259,13 @@ class ModelConstainer:
         self.fn_name = str()
         self.params = {}
         self.function = None
-        if full:
-            self.function_database: Iterable[dict] = []
-            self.functions_names = []
+        if not full:
+            return
+        self.function_database: Iterable[dict[str, str | dict[str, str]]] = []
+        self.functions_names = []
 
-    def setDatabase(self, function_database: Iterable[dict]) -> None:
+    def setDatabase(
+            self,
+            function_database: Iterable[dict[str, str | dict[str, str]]]
+            ) -> None:
         self.function_database = function_database
